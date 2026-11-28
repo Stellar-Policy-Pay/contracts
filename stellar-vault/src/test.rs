@@ -1,6 +1,8 @@
-use crate::{Policy, Vault, VaultArgs, VaultClient, VaultError};
+use crate::{Policy, StorageKey, Vault, VaultArgs, VaultClient, VaultError};
 use soroban_sdk::{
-    testutils::{Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke},
+    testutils::{
+        storage::Persistent as _, Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke,
+    },
     token, vec,
     xdr::{ContractEventBody, Int128Parts, ScSymbol, ScVal},
     Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Val, Vec,
@@ -173,6 +175,35 @@ fn only_executor_can_make_an_allowlisted_payment_once() {
         token::Client::new(&fixture.env, &fixture.token).balance(&fixture.recipient),
         30,
     );
+}
+
+#[test]
+fn replay_stays_denied_after_the_paid_marker_expires() {
+    let fixture = Fixture::new(100);
+    assert_eq!(fixture.pay(1, 1, 10), Ok(Ok(())));
+
+    let ledger = fixture.env.ledger();
+    let sequence = ledger.sequence();
+    let marker = StorageKey::Paid(fixture.id(1));
+    let marker_ttl = || {
+        fixture.env.as_contract(&fixture.vault, || {
+            fixture.env.storage().persistent().get_ttl(&marker)
+        })
+    };
+    let expires_at = sequence + marker_ttl();
+    // Renew the vault instance while the existing marker still has its original TTL.
+    ledger.set_sequence_number(sequence + (expires_at - sequence) / 2 + 1);
+    fixture.owner_action("configure", (1_u32, &fixture.policy), |vault| {
+        vault.configure(&1, &fixture.policy);
+    });
+    assert_eq!(ledger.sequence() + marker_ttl(), expires_at);
+    ledger.set_sequence_number(expires_at + 1);
+
+    assert_eq!(fixture.pay(1, 2, 10), Err(Ok(VaultError::AlreadyPaid)));
+    assert!(fixture.vault().is_paid(&fixture.id(1)));
+    assert_eq!(fixture.vault().snapshot().balance, 90);
+    assert_eq!(fixture.pay(4, 2, 10), Ok(Ok(())));
+    assert_eq!(fixture.vault().snapshot().balance, 80);
 }
 
 #[test]
