@@ -1,26 +1,116 @@
-# Contracts
+# Stellar Policy Pay Contracts
 
-## Stellar vault
+Fund an AI agent with a separate Stellar vault, restrict who it can pay, and verify each transfer against an approved request. The Soroban vault holds a Stellar Asset Contract token and enforces spending limits. The GenLayer contract evaluates the purchase purpose against a written mandate.
 
-The Soroban vault holds the configured Stellar Asset Contract token. The owner signs policy changes, executor rotation, and withdrawals. The executor signs payments, which must match the current policy version and satisfy the recipient allowlist, expiry, and per-payment, weekly, and total limits.
+[Developer docs](https://stellar-policy-pay.vercel.app/docs) · [Wallet workspace](https://stellar-policy-pay.vercel.app/workspace) · [Backend and MCP](https://github.com/Stellar-Policy-Pay/backend) · [Frontend](https://github.com/Stellar-Policy-Pay/frontend)
 
-Requests to configure, pause, revoke, or rotate the executor carry the policy version the owner expects and fail if another action has already changed that version.
+- [Verified payment and deployment](#verified-payment-and-deployment)
+- [Architecture and authorization](#architecture-and-authorization)
+- [Integration and contract interface](#integration-and-contract-interface)
+- [Build and test](#build-and-test)
+- [Changes since the previous commit](#changes-since-the-previous-commit)
 
-Amounts use the token's base units. Weekly usage resets at ledger timestamps divisible by 604800. Policy changes and funding preserve total usage. Paid request IDs are persistent ledger entries. If a replay marker is archived, its entry must be restored before it can be accessed.
+## Verified payment and deployment
 
-Build with Rust 1.91 or newer and Stellar CLI 30 or newer. Run these commands from the repository root.
+**The hosted application transferred 0.01 Circle Testnet USDC on Stellar.** Horizon reports a successful `invoke_host_function` operation in ledger **5977074** on November 28, 2026 at **23:36:55 UTC**. Its asset balance changes show a transfer of `0.0100000` USDC from the vault to the allowlisted recipient.
+
+| What to verify | Full identifier | Evidence |
+| --- | --- | --- |
+| **USDC payout** | `4656e117e325f5cf1c5bcc7669af477182f8707533ed225b8916b42eac254013` | [Stellar Explorer transaction](https://stellar.expert/explorer/testnet/tx/4656e117e325f5cf1c5bcc7669af477182f8707533ed225b8916b42eac254013) · [Horizon transfer record](https://horizon-testnet.stellar.org/transactions/4656e117e325f5cf1c5bcc7669af477182f8707533ed225b8916b42eac254013/operations) |
+| Vault creation | `da478f67233cb1bb9911378d44bbd88148706cba2277ff139489548cb84e57b3` | [Owner-signed deployment](https://stellar.expert/explorer/testnet/tx/da478f67233cb1bb9911378d44bbd88148706cba2277ff139489548cb84e57b3) |
+| Deposit of 0.08 USDC | `0f7cd3bfac6b23c7f37aad2af103034960e4d0337ddba024e4a742e7ba9f1ae1` | [Horizon funding transfer](https://horizon-testnet.stellar.org/transactions/0f7cd3bfac6b23c7f37aad2af103034960e4d0337ddba024e4a742e7ba9f1ae1/operations) |
+| Soroban vault that paid | `CBR2JT2TBCPKKP6KSH6AGFXDDG4L2IG3AD3MHZ2FTEWQDV6D4D7SS6FQ` | [Vault on Stellar Testnet](https://stellar.expert/explorer/testnet/contract/CBR2JT2TBCPKKP6KSH6AGFXDDG4L2IG3AD3MHZ2FTEWQDV6D4D7SS6FQ) |
+| Recipient | `GBEDYAIRWCFSCTQZGFXS56BJEKJRJPUP6P3BYC3PJ7WUQ2RKVJM4AOH7` | [Recipient transfer in Horizon](https://horizon-testnet.stellar.org/transactions/4656e117e325f5cf1c5bcc7669af477182f8707533ed225b8916b42eac254013/operations) |
+| Circle Testnet USDC issuer | `GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5` | [Circle asset registry](https://developers.circle.com/stablecoins/usdc-contract-addresses) |
+| Stellar Asset Contract | `CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA` | [USDC contract on Stellar Testnet](https://stellar.expert/explorer/testnet/contract/CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA) |
+| Vault WASM SHA-256 | `008fe4db6e979fa828b6aee17a0f50163f0b7fe51f7b79d5ed4354dc6527441b` | [Vault artifact record](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/testnet.json) |
+| WASM upload transaction | `f358e2887766e90759fc7f697cde90f4864a6582e5a4671512892a8ae13e5489` | [Stellar upload in ledger 5975957](https://stellar.expert/explorer/testnet/tx/f358e2887766e90759fc7f697cde90f4864a6582e5a4671512892a8ae13e5489) |
+| GenLayer reviewer on StudioNet (chain 61999) | `0xdaE11F3080Cd0491ED97a19538011a32983392ea` | [Reviewer deployment transaction and finality](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/testnet.json) |
+| GenLayer deployment transaction | `0x96d8a493db4d94fd0f395b914a6a0ed7d13ede3db470856a78f5abe020b386dd` | [Finalized StudioNet deployment record](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/testnet.json) |
+| Finalized GenLayer approval for this payout | `0xad9a16b5801d29d575a1ccf6a57ae19d4db65f2aca059ca378aae38ebc4d68b6` | [Request ID, decision, and Stellar transaction](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/hosted-testnet.json) |
+
+To reproduce the ledger check with `curl` and `jq`, inspect the official Horizon operation. Check that the transaction succeeded and that the issuer, sender, recipient, and amount match the table.
+
+```sh
+tx=4656e117e325f5cf1c5bcc7669af477182f8707533ed225b8916b42eac254013
+curl -fsS "https://horizon-testnet.stellar.org/transactions/$tx/operations" \
+  | jq '._embedded.records[] | select(.transaction_successful) | .asset_balance_changes[] | select(.asset_code == "USDC")'
+```
+
+The same hosted run returned `rejected` for an entertainment purchase and `needs_information` for an incomplete request. The original approved request returned the same Stellar hash when retried. The transfer used faucet-issued USDC on Stellar Testnet. [Hosted verification record](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/hosted-testnet.json)
+
+## Architecture and authorization
+
+```mermaid
+sequenceDiagram
+    actor Owner
+    actor Agent
+    participant API as Payment API and executor
+    participant Review as GenLayer AgentMandate
+    participant RPC as Stellar RPC
+    participant Vault as Soroban vault
+    participant SAC as Stellar Asset Contract
+    Owner->>Vault: Sign vault creation and policy
+    Owner->>SAC: Deposit USDC to vault address
+    Agent->>API: Submit scoped payment request
+    API->>Review: Register policy and evaluate exact request
+    Review-->>API: Finalized decision bound to policy and request
+    alt Approved and still within on-chain policy
+        API->>Vault: Executor signs pay
+        Vault->>SAC: Transfer vault USDC to recipient
+        API->>RPC: Read successful transaction result
+        RPC-->>API: Return paid and token transfer events
+    else Rejected or more evidence needed
+        API-->>Agent: Return review status
+    end
+```
+
+The owner signs changes to the spending authority and can withdraw available funds. The agent credential grants access to the request API for one vault. The backend executor verifies the finalized GenLayer verdict against the exact request and current policy before it signs a payout. The vault checks executor authorization, policy version, expiry, recipients, spending caps, and replay protection when the payout runs. The backend checks both the vault's `paid` event and the matching asset transfer before reporting `settled`. [Settlement verification source](https://github.com/Stellar-Policy-Pay/backend/blob/main/src/stellar.ts)
+
+| Component | Source | Responsibility |
+| --- | --- | --- |
+| Soroban vault | [`stellar-vault/src/lib.rs`](stellar-vault/src/lib.rs) | Holds the configured token and enforces the policy at settlement |
+| GenLayer reviewer | [`genlayer/AgentMandate.py`](genlayer/AgentMandate.py) | Records versioned mandates and reviews exact payment requests |
+| API and worker | [Backend repository](https://github.com/Stellar-Policy-Pay/backend) | Authenticates wallet and agent calls, waits for finality, submits payouts, and checks receipts |
+
+## Integration and contract interface
+
+To integrate at the application level, create and fund a vault in the workspace, issue a key for that vault, and call the payment API or MCP tools. The workspace prepares Soroban XDR for owner operations, and the wallet signs it before submission. Use the hosted guide for complete requests, status handling, and local setup. [REST and MCP integration](https://stellar-policy-pay.vercel.app/docs#rest)
+
+| Soroban entry point | Caller | Contract behavior |
+| --- | --- | --- |
+| `__constructor(owner, executor, token, policy)` | Owner | Initializes an active vault at policy version 1 |
+| `configure(expected_version, policy)` | Owner | Installs the next active policy and clears a pause or revocation |
+| `pause(expected_version)` and `revoke(expected_version)` | Owner | Stops agent payouts and advances the policy version |
+| `rotate_executor(expected_version, executor)` | Owner | Changes the signer for future payouts and advances the version |
+| `withdraw(amount)` | Owner | Transfers the configured token back to the owner |
+| `pay(request_id, policy_version, recipient, amount, valid_until, request_hash, decision_ref)` | Executor | Checks limits, records the request as paid, transfers the token, and emits `paid` |
+| `snapshot()` and `is_paid(request_id)` | Read access | Return current vault state and check the persistent replay marker |
+
+Fund a deployed vault by transferring the configured token to its contract address. Amounts use integer base units, with `10,000,000` units per USDC. The policy accepts 1–64 unique recipients and requires per-payment limit ≤ weekly budget ≤ total budget. Weekly spend uses `floor(ledger_timestamp / 604800)` buckets. Policy changes preserve accumulated spend. A failed token transfer reverts the charge and replay marker together. An archived replay marker must be restored before it can be accessed. [Vault interface and policy validation](stellar-vault/src/lib.rs)
+
+The GenLayer operator registers the exact UTF-8 mandate and its SHA-256 hash with `register_policy`. The worker calls `evaluate` with the exact request JSON and request hash. The stored decision binds the request ID, policy key, policy version, mandate hash, and request hash. For integration, use `get_policy` and `get_decision` to inspect those records. Mandate and payment context are sent to StudioNet. [GenLayer implementation](genlayer/AgentMandate.py)
+
+## Build and test
+
+Use Rust 1.91 or newer and Stellar CLI 30 or newer for the vault. Run the commands from this repository root. [Stellar CLI installation](https://developers.stellar.org/docs/tools/cli/install-cli)
 
 ```sh
 rustup target add wasm32v1-none
+cargo fmt --all -- --check
 cargo test --locked
 stellar contract build --package stellar-vault
 ```
 
-The build writes `target/wasm32v1-none/release/stellar_vault.wasm`. The Stellar CLI processes the generated contract spec.
+The build writes `target/wasm32v1-none/release/stellar_vault.wasm`. To use your own WASM on Testnet, upload it with your funded Stellar CLI identity and set the printed hash as `SPP_TREASURY_WASM_HASH` on the backend. The wallet setup flow then instantiates a vault for each owner.
 
-## GenLayer AgentMandate
+```sh
+stellar contract upload --network testnet \
+  --wasm target/wasm32v1-none/release/stellar_vault.wasm \
+  --source-account testnet-executor
+```
 
-The operator registers the exact UTF-8 mandate and its SHA-256 hash. The governance contract validates the hash and policy binding of each exact payment request JSON before requesting independent reviews. The stored decision references the request and policy hashes.
+Test and lint the GenLayer source before deploying it with the backend script. Use a funded StudioNet operator to deploy and to write policy reviews. [Reviewer deployment instructions](https://github.com/Stellar-Policy-Pay/backend#local-setup)
 
 ```sh
 python3 -B -m unittest discover -s genlayer/tests
@@ -29,4 +119,8 @@ python3 -m venv .venv
 .venv/bin/genvm-lint check genlayer/AgentMandate.py
 ```
 
-`AgentMandate.py` is adapted from AgentPay's governance contract under the MIT license. [License](genlayer/LICENSE)
+## Changes since the previous commit
+
+This documentation update adds verifiable Testnet receipts, the contract call flow, and the build and integration instructions. The previous commit, `391bc14`, added a regression test that advances past a replay marker's TTL and proves the same request stays blocked. That commit changed the test suite. [Diff since `391bc14`](https://github.com/Stellar-Policy-Pay/contracts/compare/391bc14...main) · [Replay regression commit](https://github.com/Stellar-Policy-Pay/contracts/commit/391bc14)
+
+See the contribution guide for reproducible tests and open work. Both contracts use the MIT license. `AgentMandate.py` adapts code from AgentPay under its original notice. [Contributing](CONTRIBUTING.md) · [Vault license](LICENSE) · [GenLayer license](genlayer/LICENSE)
