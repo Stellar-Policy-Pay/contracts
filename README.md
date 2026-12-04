@@ -1,11 +1,12 @@
 # Stellar Policy Pay Contracts
 
-Fund an AI agent with a separate Stellar vault, restrict who it can pay, and verify each transfer against an approved request. The Soroban vault holds a Stellar Asset Contract token and enforces spending limits. The GenLayer contract evaluates the purchase purpose against a written mandate.
+When an agent can sign for a funded wallet, a wrong amount or recipient can become an on-chain transfer. These contracts let the owner fund a separate Soroban vault and set the conditions under which its configured executor can move USDC. GenLayer evaluates purchase intent against the owner’s written mandate, and the vault applies the numerical and recipient rules at settlement. [Why agent spending needs a policy](https://stellar-policy-pay.vercel.app/docs#why-policy)
 
 [Developer docs](https://stellar-policy-pay.vercel.app/docs) · [Wallet workspace](https://stellar-policy-pay.vercel.app/workspace) · [Backend and MCP](https://github.com/Stellar-Policy-Pay/backend) · [Frontend](https://github.com/Stellar-Policy-Pay/frontend)
 
 - [Verified payment and deployment](#verified-payment-and-deployment)
 - [Architecture and authorization](#architecture-and-authorization)
+- [What Soroban enforces](#what-soroban-enforces)
 - [Integration and contract interface](#integration-and-contract-interface)
 - [Build and test](#build-and-test)
 - [Changes since the previous commit](#changes-since-the-previous-commit)
@@ -72,6 +73,14 @@ The owner signs changes to the spending authority and can withdraw available fun
 | Soroban vault | [`stellar-vault/src/lib.rs`](stellar-vault/src/lib.rs) | Holds the configured token and enforces the policy at settlement |
 | GenLayer reviewer | [`genlayer/AgentMandate.py`](genlayer/AgentMandate.py) | Records versioned mandates and reviews exact payment requests |
 | API and worker | [Backend repository](https://github.com/Stellar-Policy-Pay/backend) | Authenticates wallet and agent calls, waits for finality, submits payouts, and checks receipts |
+
+## What Soroban enforces
+
+An executor signature authorizes a payout only while the policy is active. `pay` checks the current policy version, the payout and policy expiry, the recipient allowlist, a positive amount, available balance, per-payment and weekly and lifetime caps, and an unused request ID. These rules still apply if the configured executor signs a payout outside the backend. [Soroban payout implementation](stellar-vault/src/lib.rs)
+
+The worker validates the finalized GenLayer decision before it signs. The vault records the supplied request hash and decision reference in its `paid` event. To audit a payout, match that event to the successful USDC transfer on Stellar, then resolve the decision reference on StudioNet and check the finalized verdict against the request ID, request hash, mandate hash, and policy version. [Worker verification](https://github.com/Stellar-Policy-Pay/backend/blob/main/src/worker.ts) · [Published payout and review](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/hosted-testnet.json)
+
+If the executor is exposed, an owner-signed pause or revocation advances the policy version and stops future payouts once confirmed. The owner can still withdraw funds. The owner can also rotate the executor. A subsequent policy configuration reactivates the vault and keeps accumulated spend. [Owner authorization and vault methods](stellar-vault/src/lib.rs)
 
 ## Integration and contract interface
 
