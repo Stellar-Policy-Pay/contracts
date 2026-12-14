@@ -91,6 +91,18 @@ class MandateTests(unittest.TestCase):
             self.contract.register_policy("vault", "vault", 2, self.mandate_hash, self.mandate + " ")
         self.assertEqual(self.contract.get_policy("vault:vault:2"), "")
 
+    def test_policy_registration_checks_vault_binding_hash_and_text(self):
+        for agent, text, mandate_hash, error in [
+            ("elsewhere", self.mandate, self.mandate_hash, "same vault"),
+            ("vault", self.mandate, "abcd", "Expected a bytes32 reference"),
+            ("vault", self.mandate, "0x" + "g" * 64, "Invalid bytes32 reference"),
+            ("vault", "  short  ", digest("  short  "), "8 to 4000 characters"),
+            ("vault", "a" * 4001, digest("a" * 4001), "8 to 4000 characters"),
+        ]:
+            with self.subTest(agent=agent, error=error), self.assertRaisesRegex(ValueError, error):
+                self.contract.register_policy("vault", agent, 2, mandate_hash, text)
+        self.assertEqual(self.contract.get_policy("vault:vault:2"), "")
+
     def test_exact_utf8_request_and_immutable_policy_are_bound_to_decision(self):
         self.add_verdict()
         payload = json.dumps(self.request, ensure_ascii=False, separators=(",", ":"))
@@ -155,6 +167,15 @@ class MandateTests(unittest.TestCase):
         ]:
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 self.evaluate(payload)
+        oversized = {**self.request, "evidence": "é" * 6000}
+        with self.assertRaisesRegex(ValueError, "exceeds 12000 bytes"):
+            self.evaluate(json.dumps(oversized, ensure_ascii=False))
+        self.assertEqual(self.prompts, [])
+
+    def test_unknown_policy_never_reaches_validators(self):
+        payload = json.dumps(self.request)
+        with self.assertRaisesRegex(ValueError, "Unknown policy"):
+            self.contract.evaluate(self.request_id, "vault:vault:2", digest(payload), payload)
         self.assertEqual(self.prompts, [])
 
     def test_validators_disagreeing_on_status_cannot_approve(self):
@@ -164,6 +185,27 @@ class MandateTests(unittest.TestCase):
         ])
         with self.assertRaisesRegex(RuntimeError, "Independent validators disagreed"):
             self.evaluate()
+        self.assertEqual(self.contract.get_decision(self.request_id), "")
+
+    def test_malformed_independent_verdict_counts_as_disagreement(self):
+        self.answers.extend([
+            {"status": "approved", "reason": "The service provides a dataset."},
+            {"status": "approved", "reason": {}},
+        ])
+        with self.assertRaisesRegex(RuntimeError, "Independent validators disagreed"):
+            self.evaluate()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(self.contract.get_decision(self.request_id), "")
+
+    def test_no_verdict_when_the_consensus_leader_fails(self):
+        def failed_leader(_, validator):
+            self.assertFalse(validator(object()))
+            raise RuntimeError("Independent validators disagreed")
+
+        with patch.object(self.sdk.gl.vm, "run_nondet_unsafe", failed_leader):
+            with self.assertRaisesRegex(RuntimeError, "Independent validators disagreed"):
+                self.evaluate()
+        self.assertEqual(self.prompts, [])
         self.assertEqual(self.contract.get_decision(self.request_id), "")
 
     def test_validators_can_reject_an_ungrounded_explanation(self):
@@ -184,9 +226,14 @@ class MandateTests(unittest.TestCase):
         self.assertEqual(decision["status"], "needs_information")
 
     def test_malformed_verdict_never_creates_a_decision(self):
-        self.answers.append({"status": "approved", "reason": {}})
-        with self.assertRaisesRegex(ValueError, "Verdict requires"):
-            self.evaluate()
+        for result, error in [
+            (None, "Expected a structured verdict"),
+            ({"status": "pending", "reason": "Waiting for a response"}, "Invalid verdict status"),
+            ({"status": "approved", "reason": {}}, "Verdict requires"),
+        ]:
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, error):
+                self.answers.append(result)
+                self.evaluate()
         self.assertEqual(self.contract.get_decision(self.request_id), "")
 
     def test_only_operator_writes_and_versions_remain_readable(self):

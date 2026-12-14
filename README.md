@@ -4,6 +4,15 @@ When an agent can sign for a funded wallet, a wrong amount or recipient can beco
 
 [Developer docs](https://stellar-policy-pay.vercel.app/docs) · [Wallet workspace](https://stellar-policy-pay.vercel.app/workspace) · [Backend and MCP](https://github.com/Stellar-Policy-Pay/backend) · [Frontend](https://github.com/Stellar-Policy-Pay/frontend)
 
+## Changes made for Stellar Hacks: Full Orbit
+
+The reported Testnet transaction below uses the original vault. The new locally built vault adds `daily_budget` to the policy and reports `day` and `daily_spent` in the snapshot. The UTC day is `floor(ledger_timestamp / 86400)`. A policy update keeps the accrued daily, weekly, and lifetime spend. A passkey-owned vault is created with the configured Circle TokenMessengerMinter as the final constructor argument.
+
+- `bridge_withdraw` verifies the owner’s authorization, allows the exact amount for one Circle burn, and records a unique withdrawal ID. The source operation and allowance are atomic. CCTP supports six decimals. Seven-decimal dust stays in the vault.
+- `__check_auth` validates one approved x402 USDC transfer using the configured executor’s signature and the exact Soroban invocation. It shares the recipient and budget checks with `pay`. Both payment paths require the recipient and the paying vault to have different addresses. The on-chain replay marker is written in the same transaction as settlement. The x402 transfer emits the USDC asset contract’s transfer event.
+
+Run `cargo test --locked` to verify the vault. Use Stellar CLI 30.0.1 to build the v2 WASM. Confirm live Testnet evidence for the new entry points before including it in the submission. [Stellar CLI](https://developers.stellar.org/docs/tools/cli/install-cli)
+
 - [Verified payment and deployment](#verified-payment-and-deployment)
 - [Architecture and authorization](#architecture-and-authorization)
 - [What Soroban enforces](#what-soroban-enforces)
@@ -88,15 +97,16 @@ To integrate at the application level, create and fund a vault in the workspace,
 
 | Soroban entry point | Caller | Contract behavior |
 | --- | --- | --- |
-| `__constructor(owner, executor, token, policy)` | Owner | Initializes an active vault at policy version 1 |
+| `__constructor(owner, executor, token, policy, messenger)` | Owner | Initializes a v2 vault with the Circle TokenMessengerMinter |
 | `configure(expected_version, policy)` | Owner | Installs the next active policy and clears a pause or revocation |
 | `pause(expected_version)` and `revoke(expected_version)` | Owner | Stops agent payouts and advances the policy version |
 | `rotate_executor(expected_version, executor)` | Owner | Changes the signer for future payouts and advances the version |
 | `withdraw(amount)` | Owner | Transfers the configured token back to the owner |
+| `bridge_withdraw(transfer_id, amount, destination_domain, mint_recipient, max_fee, valid_until)` | Owner | Atomically approves and burns USDC through Circle CCTP |
 | `pay(request_id, policy_version, recipient, amount, valid_until, request_hash, decision_ref)` | Executor | Checks limits, records the request as paid, transfers the token, and emits `paid` |
 | `snapshot()` and `is_paid(request_id)` | Read access | Return current vault state and check the persistent replay marker |
 
-Fund a deployed vault by transferring the configured token to its contract address. Amounts use integer base units, with `10,000,000` units per USDC. The policy accepts 1–64 unique recipients and requires per-payment limit ≤ weekly budget ≤ total budget. Weekly spend uses `floor(ledger_timestamp / 604800)` buckets. Policy changes preserve accumulated spend. A failed token transfer reverts the charge and replay marker together. An archived replay marker must be restored before it can be accessed. [Vault interface and policy validation](stellar-vault/src/lib.rs)
+Fund a deployed vault by transferring the configured token to its contract address. Amounts use integer base units, with `10,000,000` units per USDC. The policy accepts 1–64 unique recipients and requires per-payment limit ≤ daily budget ≤ weekly budget ≤ total budget. Weekly spend uses `floor(ledger_timestamp / 604800)` buckets. Policy changes preserve accumulated spend. A failed token transfer reverts the charge and replay marker together. An archived replay marker must be restored before it can be accessed. [Vault interface and policy validation](stellar-vault/src/lib.rs)
 
 The GenLayer operator registers the exact UTF-8 mandate and its SHA-256 hash with `register_policy`. The worker calls `evaluate` with the exact request JSON and request hash. The stored decision binds the request ID, policy key, policy version, mandate hash, and request hash. For integration, use `get_policy` and `get_decision` to inspect those records. Mandate and payment context are sent to StudioNet. [GenLayer implementation](genlayer/AgentMandate.py)
 

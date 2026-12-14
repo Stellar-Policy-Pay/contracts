@@ -139,9 +139,9 @@ class AgentMandate(gl.Contract):
                 return False
             try:
                 candidate = self._verdict(leader_result.calldata)
+                independent = leader_fn()
             except gl.UserError:
                 return False
-            independent = leader_fn()
             if independent["status"] != candidate["status"]:
                 return False
             review = gl.nondet.exec_prompt(

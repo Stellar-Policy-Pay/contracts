@@ -1,14 +1,22 @@
 use crate::{Policy, StorageKey, Vault, VaultArgs, VaultClient, VaultError};
+#[path = "test_bridge.rs"]
+mod bridge;
+#[path = "test_x402.rs"]
+mod x402;
 use soroban_sdk::{
     testutils::{
-        storage::Persistent as _, Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke,
+        storage::{Instance as _, Persistent as _},
+        Address as _, Events as _, Ledger, MockAuth, MockAuthInvoke,
     },
     token, vec,
-    xdr::{ContractEventBody, Int128Parts, ScSymbol, ScVal},
-    Address, BytesN, ConversionError, Env, IntoVal, InvokeError, Val, Vec,
+    xdr::{
+        AccountId, ContractEventBody, Int128Parts, PublicKey, ScAddress, ScSymbol, ScVal, Uint256,
+    },
+    Address, BytesN, ConversionError, Env, IntoVal, InvokeError, TryFromVal, Val, Vec,
 };
 
 const WEEK_SECONDS: u64 = 604_800;
+const DAY_SECONDS: u64 = 86_400;
 type PaymentResult = Result<Result<(), ConversionError>, Result<VaultError, InvokeError>>;
 
 struct Fixture {
@@ -17,26 +25,40 @@ struct Fixture {
     executor: Address,
     recipient: Address,
     token: Address,
+    messenger: Address,
     vault: Address,
     policy: Policy,
 }
 
 impl Fixture {
     fn new(balance: i128) -> Self {
+        Self::with_executor_key(balance, None)
+    }
+
+    fn with_executor_key(balance: i128, key: Option<[u8; 32]>) -> Self {
         let env = Env::new_with_config(soroban_sdk::testutils::EnvTestConfig {
             capture_snapshot_at_drop: false,
         });
         env.ledger().set_timestamp(2 * WEEK_SECONDS + 10);
         env.mock_all_auths();
         let owner = Address::generate(&env);
-        let executor = Address::generate(&env);
+        let executor = match key {
+            Some(key) => Address::try_from_val(
+                &env,
+                &ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key)))),
+            )
+            .unwrap(),
+            None => Address::generate(&env),
+        };
         let recipient = Address::generate(&env);
         let token = env
             .register_stellar_asset_contract_v2(owner.clone())
             .address();
+        let messenger = env.register(bridge::TestMessenger, ());
         let policy = Policy {
             mandate_hash: BytesN::from_array(&env, &[1; 32]),
             per_payment_limit: 40,
+            daily_budget: 60,
             weekly_budget: 60,
             total_budget: 100,
             valid_until: 5 * WEEK_SECONDS,
@@ -44,7 +66,7 @@ impl Fixture {
         };
         let vault = env.register(
             Vault,
-            VaultArgs::__constructor(&owner, &executor, &token, &policy),
+            VaultArgs::__constructor(&owner, &executor, &token, &policy, &messenger),
         );
         let fixture = Self {
             env,
@@ -52,6 +74,7 @@ impl Fixture {
             executor,
             recipient,
             token,
+            messenger,
             vault,
             policy,
         };
@@ -72,6 +95,11 @@ impl Fixture {
 
     fn id(&self, byte: u8) -> BytesN<32> {
         BytesN::from_array(&self.env, &[byte; 32])
+    }
+
+    fn instance_ttl(&self) -> u32 {
+        self.env
+            .as_contract(&self.vault, || self.env.storage().instance().get_ttl())
     }
 
     fn try_payment(
@@ -178,6 +206,38 @@ fn only_executor_can_make_an_allowlisted_payment_once() {
 }
 
 #[test]
+fn payment_to_the_vault_itself_does_not_charge_the_policy() {
+    let fixture = Fixture::new(100);
+    let policy = Policy {
+        recipients: vec![
+            &fixture.env,
+            fixture.recipient.clone(),
+            fixture.vault.clone(),
+        ],
+        ..fixture.policy.clone()
+    };
+    fixture.owner_action("configure", (1_u32, &policy), |vault| {
+        vault.configure(&1, &policy);
+    });
+    let before = fixture.vault().snapshot();
+
+    assert_eq!(
+        fixture.try_payment(
+            &fixture.executor,
+            1,
+            2,
+            &fixture.vault,
+            10,
+            fixture.env.ledger().timestamp() + 60,
+        ),
+        Err(Ok(VaultError::RecipientDenied)),
+    );
+    assert_eq!(fixture.vault().snapshot(), before);
+    assert!(!fixture.vault().is_paid(&fixture.id(1)));
+    assert_eq!(fixture.pay(1, 2, 10), Ok(Ok(())));
+}
+
+#[test]
 fn replay_stays_denied_after_the_paid_marker_expires() {
     let fixture = Fixture::new(100);
     assert_eq!(fixture.pay(1, 1, 10), Ok(Ok(())));
@@ -204,6 +264,31 @@ fn replay_stays_denied_after_the_paid_marker_expires() {
     assert_eq!(fixture.vault().snapshot().balance, 90);
     assert_eq!(fixture.pay(4, 2, 10), Ok(Ok(())));
     assert_eq!(fixture.vault().snapshot().balance, 80);
+}
+
+#[test]
+fn owner_withdrawal_keeps_the_vault_live() {
+    let fixture = Fixture::new(100);
+    let initial_ttl = fixture.instance_ttl();
+    let ledger = fixture.env.ledger();
+    ledger.set_sequence_number(ledger.sequence() + initial_ttl / 2 + 1);
+
+    fixture.owner_action("withdraw", (20_i128,), |vault| vault.withdraw(&20));
+
+    assert_eq!(fixture.vault().snapshot().balance, 80);
+    assert_eq!(fixture.instance_ttl(), initial_ttl);
+}
+
+#[test]
+fn owner_withdrawal_rejects_nonpositive_amounts() {
+    let fixture = Fixture::new(100);
+    for amount in [0_i128, -1] {
+        assert_eq!(
+            fixture.owner_action("withdraw", (amount,), |vault| vault.try_withdraw(&amount)),
+            Err(Ok(VaultError::InvalidAmount)),
+        );
+    }
+    assert_eq!(fixture.vault().snapshot().balance, 100);
 }
 
 #[test]
@@ -236,7 +321,7 @@ fn payment_event_exposes_the_exact_receipt_fields() {
 }
 
 #[test]
-fn caps_apply_and_only_the_weekly_counter_resets_at_the_boundary() {
+fn caps_apply_and_periodic_counters_reset_at_the_week_boundary() {
     let fixture = Fixture::new(150);
     assert_eq!(fixture.pay(1, 1, 41), Err(Ok(VaultError::PerPaymentLimit)));
     assert_eq!(fixture.pay(1, 1, 40), Ok(Ok(())));
@@ -245,12 +330,50 @@ fn caps_apply_and_only_the_weekly_counter_resets_at_the_boundary() {
     fixture.env.ledger().set_timestamp(3 * WEEK_SECONDS);
     let snapshot = fixture.vault().snapshot();
     assert_eq!(
-        (snapshot.week, snapshot.weekly_spent, snapshot.total_spent),
-        (3, 0, 60)
+        (
+            snapshot.week,
+            snapshot.daily_spent,
+            snapshot.weekly_spent,
+            snapshot.total_spent
+        ),
+        (3, 0, 0, 60)
     );
     assert_eq!(fixture.pay(3, 1, 40), Ok(Ok(())));
     assert_eq!(fixture.pay(4, 1, 1), Err(Ok(VaultError::TotalLimit)));
     assert_eq!(fixture.vault().snapshot().balance, 50);
+}
+
+#[test]
+fn daily_budget_resets_at_utc_midnight_and_survives_policy_changes() {
+    let fixture = Fixture::new(150);
+    let policy = Policy {
+        daily_budget: 45,
+        ..fixture.policy.clone()
+    };
+    fixture.owner_action("configure", (1_u32, &policy), |vault| {
+        vault.configure(&1, &policy);
+    });
+    assert_eq!(fixture.pay(1, 2, 40), Ok(Ok(())));
+    fixture.owner_action("configure", (2_u32, &policy), |vault| {
+        vault.configure(&2, &policy);
+    });
+    assert_eq!(fixture.pay(2, 3, 6), Err(Ok(VaultError::DailyLimit)));
+    assert_eq!(fixture.vault().snapshot().daily_spent, 40);
+    assert!(!fixture.vault().is_paid(&fixture.id(2)));
+
+    fixture.env.ledger().set_timestamp(15 * DAY_SECONDS);
+    let snapshot = fixture.vault().snapshot();
+    assert_eq!(
+        (
+            snapshot.day,
+            snapshot.daily_spent,
+            snapshot.weekly_spent,
+            snapshot.total_spent
+        ),
+        (15, 0, 40, 40)
+    );
+    assert_eq!(fixture.pay(2, 3, 6), Ok(Ok(())));
+    assert_eq!(fixture.vault().snapshot().daily_spent, 6);
 }
 
 #[test]
@@ -399,6 +522,10 @@ fn invalid_policy_cannot_replace_the_active_policy() {
             ..fixture.policy.clone()
         },
         Policy {
+            daily_budget: 61,
+            ..fixture.policy.clone()
+        },
+        Policy {
             weekly_budget: 101,
             ..fixture.policy.clone()
         },
@@ -470,13 +597,20 @@ fn vaults_sharing_a_token_have_isolated_balances_and_replay_markers() {
     let second = Fixture {
         vault: first.env.register(
             Vault,
-            VaultArgs::__constructor(&other_owner, &other_executor, &first.token, &first.policy),
+            VaultArgs::__constructor(
+                &other_owner,
+                &other_executor,
+                &first.token,
+                &first.policy,
+                &first.messenger,
+            ),
         ),
         env: first.env.clone(),
         owner: other_owner,
         executor: other_executor,
         recipient: first.recipient.clone(),
         token: first.token.clone(),
+        messenger: first.messenger.clone(),
         policy: first.policy.clone(),
     };
     second.fund(90);

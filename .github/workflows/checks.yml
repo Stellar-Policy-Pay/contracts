@@ -2,12 +2,20 @@ name: Contracts
 on: [push, pull_request]
 permissions:
   contents: read
+concurrency:
+  group: contracts-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   contracts:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: rustup update stable
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup default stable
+      - run: rustup target add wasm32v1-none
       - run: cargo fmt --all -- --check
       - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo build --locked --release --target wasm32v1-none --package stellar-vault
       - run: python3 -B -m unittest discover -s genlayer/tests
