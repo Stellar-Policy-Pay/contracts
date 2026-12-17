@@ -1,12 +1,115 @@
 use super::Fixture;
-use crate::VaultError;
+use crate::{BridgeDestination, VaultError};
 use soroban_sdk::{
     contract, contractimpl,
-    testutils::{Events as _, Ledger as _},
-    token,
+    testutils::{Events as _, Ledger as _, MockAuth, MockAuthInvoke},
+    token, vec,
     xdr::{ContractEventBody, Int128Parts, ScSymbol, ScVal},
-    Address, BytesN, Env,
+    Address, BytesN, Env, IntoVal,
 };
+
+fn bridge_destinations(env: &Env, recipient: BytesN<32>) -> soroban_sdk::Vec<BridgeDestination> {
+    vec![
+        env,
+        BridgeDestination {
+            domain: 26,
+            recipient,
+        },
+    ]
+}
+
+fn configure_bridge(fixture: &Fixture, recipient: BytesN<32>, version: u32) {
+    let destinations = bridge_destinations(&fixture.env, recipient);
+    fixture.owner_action(
+        "configure_v3",
+        (version, &fixture.policy, &destinations),
+        |vault| vault.configure_v3(&version, &fixture.policy, &destinations),
+    );
+}
+
+fn try_bridge_pay(
+    fixture: &Fixture,
+    id: BytesN<32>,
+    version: u32,
+    domain: u32,
+    recipient: BytesN<32>,
+    amount: i128,
+    max_fee: i128,
+) -> Result<Result<(), soroban_sdk::ConversionError>, Result<VaultError, soroban_sdk::InvokeError>>
+{
+    let valid_until = fixture.env.ledger().timestamp() + 60;
+    fixture
+        .vault()
+        .mock_auths(&[MockAuth {
+            address: &fixture.executor,
+            invoke: &MockAuthInvoke {
+                contract: &fixture.vault,
+                fn_name: "bridge_pay",
+                args: (
+                    &id,
+                    version,
+                    domain,
+                    &recipient,
+                    amount,
+                    valid_until,
+                    max_fee,
+                    &fixture.id(8),
+                    &fixture.id(9),
+                )
+                    .into_val(&fixture.env),
+                sub_invokes: &[],
+            },
+        }])
+        .try_bridge_pay(
+            &id,
+            &version,
+            &domain,
+            &recipient,
+            &amount,
+            &valid_until,
+            &max_fee,
+            &fixture.id(8),
+            &fixture.id(9),
+        )
+}
+
+#[test]
+fn executor_bridge_pay_charges_budget_and_requires_an_allowed_destination() {
+    let fixture = Fixture::new(100);
+    let recipient = fixture.id(2);
+    let denied = fixture.id(3);
+    configure_bridge(&fixture, recipient.clone(), 1);
+    let snapshot = fixture.vault().snapshot();
+    assert_eq!(snapshot.policy_version, 2);
+    assert_eq!(snapshot.bridge_destinations.len(), 1);
+    assert_eq!(
+        try_bridge_pay(&fixture, fixture.id(1), 2, 26, denied, 30, 10),
+        Err(Ok(VaultError::DestinationDenied))
+    );
+    assert_eq!(
+        try_bridge_pay(&fixture, fixture.id(1), 2, 26, recipient.clone(), 30, 10),
+        Ok(Ok(()))
+    );
+    let events = fixture
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&fixture.vault);
+    let ContractEventBody::V0(event) = &events.events()[0].body;
+    assert_eq!(
+        event.topics.as_slice()[0],
+        ScVal::Symbol(ScSymbol("bridge_paid".try_into().unwrap()))
+    );
+    let snapshot = fixture.vault().snapshot();
+    assert_eq!(snapshot.weekly_spent, 30);
+    assert_eq!(snapshot.daily_spent, 30);
+    assert_eq!(snapshot.balance, 70);
+    assert!(fixture.vault().is_paid(&fixture.id(1)));
+    assert_eq!(
+        try_bridge_pay(&fixture, fixture.id(1), 2, 26, recipient, 30, 10),
+        Err(Ok(VaultError::AlreadyPaid))
+    );
+}
 
 #[contract]
 pub(super) struct TestMessenger;

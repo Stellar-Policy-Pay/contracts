@@ -66,7 +66,7 @@ impl Fixture {
         };
         let vault = env.register(
             Vault,
-            VaultArgs::__constructor(&owner, &executor, &token, &policy, &messenger),
+            VaultArgs::__constructor(&owner, &executor, &token, &policy, &messenger, &vec![&env]),
         );
         let fixture = Self {
             env,
@@ -603,6 +603,7 @@ fn vaults_sharing_a_token_have_isolated_balances_and_replay_markers() {
                 &first.token,
                 &first.policy,
                 &first.messenger,
+                &vec![&first.env],
             ),
         ),
         env: first.env.clone(),

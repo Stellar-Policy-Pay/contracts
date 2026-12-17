@@ -15,6 +15,8 @@ const DAY_SECONDS: u64 = 86_400;
 const WEEK_SECONDS: u64 = 7 * DAY_SECONDS;
 const TTL_TARGET: u32 = 30 * 17_280;
 const MAX_RECIPIENTS: u32 = 64;
+const STELLAR_CCTP_DOMAIN: u32 = 27;
+const CCTP_UNIT_FACTOR: i128 = 10;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +28,13 @@ pub struct Policy {
     pub total_budget: i128,
     pub valid_until: u64,
     pub recipients: Vec<Address>,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BridgeDestination {
+    pub domain: u32,
+    pub recipient: BytesN<32>,
 }
 
 #[contracttype]
@@ -44,6 +53,7 @@ pub struct Snapshot {
     pub weekly_spent: i128,
     pub total_spent: i128,
     pub balance: i128,
+    pub bridge_destinations: Vec<BridgeDestination>,
 }
 
 #[contractevent(topics = ["paid"])]
@@ -53,6 +63,19 @@ pub struct PaymentEvent {
     pub policy_version: u32,
     pub recipient: Address,
     pub amount: i128,
+    pub request_hash: BytesN<32>,
+    pub decision_ref: BytesN<32>,
+}
+
+#[contractevent(topics = ["bridge_paid"])]
+pub struct BridgePaymentEvent {
+    #[topic]
+    pub request_id: BytesN<32>,
+    pub policy_version: u32,
+    pub destination_domain: u32,
+    pub mint_recipient: BytesN<32>,
+    pub amount: i128,
+    pub max_fee: i128,
     pub request_hash: BytesN<32>,
     pub decision_ref: BytesN<32>,
 }
@@ -77,6 +100,7 @@ pub enum VaultError {
     InvalidDestination = 14,
     AlreadyBridged = 15,
     InvalidPaymentAuthorization = 16,
+    DestinationDenied = 17,
 }
 
 #[contracttype]
@@ -101,6 +125,7 @@ struct State {
     week: u64,
     weekly_spent: i128,
     total_spent: i128,
+    bridge_destinations: Vec<BridgeDestination>,
 }
 
 impl State {
@@ -159,11 +184,10 @@ impl State {
         }
     }
 
-    fn charge(
+    fn charge_budgets(
         self,
         env: &Env,
         policy_version: u32,
-        recipient: &Address,
         amount: i128,
         valid_until: u64,
     ) -> Result<Self, VaultError> {
@@ -180,11 +204,6 @@ impl State {
         }
         if amount <= 0 {
             return Err(VaultError::InvalidAmount);
-        }
-        if recipient == &env.current_contract_address()
-            || !self.policy.recipients.contains(recipient)
-        {
-            return Err(VaultError::RecipientDenied);
         }
         if amount > self.policy.per_payment_limit {
             return Err(VaultError::PerPaymentLimit);
@@ -212,6 +231,22 @@ impl State {
             ..self
         })
     }
+
+    fn charge(
+        self,
+        env: &Env,
+        policy_version: u32,
+        recipient: &Address,
+        amount: i128,
+        valid_until: u64,
+    ) -> Result<Self, VaultError> {
+        if recipient == &env.current_contract_address()
+            || !self.policy.recipients.contains(recipient)
+        {
+            return Err(VaultError::RecipientDenied);
+        }
+        self.charge_budgets(env, policy_version, amount, valid_until)
+    }
 }
 
 impl Policy {
@@ -231,6 +266,28 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+fn validate_bridge_destinations(
+    env: &Env,
+    destinations: &Vec<BridgeDestination>,
+) -> Result<(), VaultError> {
+    if destinations.len() > MAX_RECIPIENTS {
+        return Err(VaultError::InvalidDestination);
+    }
+    let zero = BytesN::from_array(env, &[0; 32]);
+    for index in 0..destinations.len() {
+        let destination = destinations.get(index).unwrap();
+        if destination.domain == STELLAR_CCTP_DOMAIN || destination.recipient == zero {
+            return Err(VaultError::InvalidDestination);
+        }
+        for prior in 0..index {
+            if destinations.get(prior).unwrap() == destination {
+                return Err(VaultError::InvalidDestination);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transfer(env: &Env, token: &Address, recipient: &Address, amount: i128) {
@@ -261,9 +318,11 @@ impl Vault {
         token: Address,
         policy: Policy,
         messenger: Address,
+        bridge_destinations: Vec<BridgeDestination>,
     ) -> Result<(), VaultError> {
         owner.require_auth();
         policy.validate(&env)?;
+        validate_bridge_destinations(&env, &bridge_destinations)?;
         State {
             owner,
             executor,
@@ -278,6 +337,7 @@ impl Vault {
             week: env.ledger().timestamp() / WEEK_SECONDS,
             weekly_spent: 0,
             total_spent: 0,
+            bridge_destinations,
         }
         .save(&env);
         Ok(())
@@ -288,6 +348,27 @@ impl Vault {
         policy.validate(&env)?;
         State {
             policy,
+            policy_version: state.next_version()?,
+            active: true,
+            paused: false,
+            ..state
+        }
+        .save(&env);
+        Ok(())
+    }
+
+    pub fn configure_v3(
+        env: Env,
+        expected_version: u32,
+        policy: Policy,
+        bridge_destinations: Vec<BridgeDestination>,
+    ) -> Result<(), VaultError> {
+        let state = State::load_for_owner_at_version(&env, expected_version)?;
+        policy.validate(&env)?;
+        validate_bridge_destinations(&env, &bridge_destinations)?;
+        State {
+            policy,
+            bridge_destinations,
             policy_version: state.next_version()?,
             active: true,
             paused: false,
@@ -400,6 +481,7 @@ impl Vault {
             weekly_spent,
             total_spent: state.total_spent,
             balance,
+            bridge_destinations: state.bridge_destinations,
         }
     }
 
@@ -437,6 +519,70 @@ impl Vault {
             policy_version,
             recipient,
             amount,
+            request_hash,
+            decision_ref,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bridge_pay(
+        env: Env,
+        request_id: BytesN<32>,
+        policy_version: u32,
+        destination_domain: u32,
+        mint_recipient: BytesN<32>,
+        amount: i128,
+        valid_until: u64,
+        max_fee: i128,
+        request_hash: BytesN<32>,
+        decision_ref: BytesN<32>,
+    ) -> Result<(), VaultError> {
+        let state = State::load(&env);
+        state.executor.require_auth();
+        mark_once(
+            &env,
+            &StorageKey::Paid(request_id.clone()),
+            VaultError::AlreadyPaid,
+        )?;
+        if destination_domain == STELLAR_CCTP_DOMAIN
+            || mint_recipient == BytesN::from_array(&env, &[0; 32])
+        {
+            return Err(VaultError::InvalidDestination);
+        }
+        if amount <= 0
+            || amount % CCTP_UNIT_FACTOR != 0
+            || max_fee < 0
+            || max_fee % CCTP_UNIT_FACTOR != 0
+            || max_fee >= amount
+        {
+            return Err(VaultError::InvalidAmount);
+        }
+        let destination = BridgeDestination {
+            domain: destination_domain,
+            recipient: mint_recipient.clone(),
+        };
+        if !state.bridge_destinations.contains(&destination) {
+            return Err(VaultError::DestinationDenied);
+        }
+        let next_state = state.charge_budgets(&env, policy_version, amount, valid_until)?;
+        next_state.save(&env);
+        let request = BridgeWithdrawalEvent {
+            transfer_id: request_id.clone(),
+            amount,
+            destination_domain,
+            mint_recipient,
+            max_fee,
+        };
+        request.burn(&env, &next_state.token, &next_state.messenger);
+        BridgePaymentEvent {
+            request_id,
+            policy_version,
+            destination_domain,
+            mint_recipient: request.mint_recipient,
+            amount,
+            max_fee,
             request_hash,
             decision_ref,
         }
