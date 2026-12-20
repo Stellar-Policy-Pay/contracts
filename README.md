@@ -2,16 +2,16 @@
 
 When an agent can sign for a funded wallet, a wrong amount or recipient can become an on-chain transfer. These contracts let the owner fund a separate Soroban vault and set the conditions under which its configured executor can move USDC. GenLayer evaluates purchase intent against the owner’s written mandate, and the vault applies the numerical and recipient rules at settlement. [Why agent spending needs a policy](https://stellar-policy-pay.vercel.app/docs#why-policy)
 
-[Developer docs](https://stellar-policy-pay.vercel.app/docs) · [Wallet workspace](https://stellar-policy-pay.vercel.app/workspace) · [Backend and MCP](https://github.com/Stellar-Policy-Pay/backend) · [Frontend](https://github.com/Stellar-Policy-Pay/frontend)
+[Developer docs](https://stellar-policy-pay.vercel.app/docs) · [Request explorer](https://stellar-policy-pay.vercel.app/scan) · [Wallet workspace](https://stellar-policy-pay.vercel.app/workspace) · [Backend and MCP](https://github.com/Stellar-Policy-Pay/backend) · [Submission dossier](https://github.com/Stellar-Policy-Pay/backend/blob/main/SUBMISSION.md) · [Frontend](https://github.com/Stellar-Policy-Pay/frontend)
 
 ## Changes made for Stellar Hacks: Full Orbit
 
-The reported Testnet transaction below uses the original vault. The new locally built vault adds `daily_budget` to the policy and reports `day` and `daily_spent` in the snapshot. The UTC day is `floor(ledger_timestamp / 86400)`. A policy update keeps the accrued daily, weekly, and lifetime spend. A passkey-owned vault is created with the configured Circle TokenMessengerMinter as the final constructor argument.
+The reported Testnet transaction below uses the original vault. The current V3 vault adds `daily_budget` to the policy, reports `day` and `daily_spent` in the snapshot, and stores cross-chain bridge destinations. The UTC day is `floor(ledger_timestamp / 86400)`. A policy update keeps the accrued daily, weekly, and lifetime spend. A passkey-owned vault is created with the configured Circle TokenMessengerMinter and bridge destinations in the constructor.
 
 - `bridge_withdraw` verifies the owner’s authorization, allows the exact amount for one Circle burn, and records a unique withdrawal ID. The source operation and allowance are atomic. CCTP supports six decimals. Seven-decimal dust stays in the vault.
 - `__check_auth` validates one approved x402 USDC transfer using the configured executor’s signature and the exact Soroban invocation. It shares the recipient and budget checks with `pay`. Both payment paths require the recipient and the paying vault to have different addresses. The on-chain replay marker is written in the same transaction as settlement. The x402 transfer emits the USDC asset contract’s transfer event.
 
-Run `cargo test --locked` to verify the vault. Use Stellar CLI 30.0.1 to build the v2 WASM. Confirm live Testnet evidence for the new entry points before including it in the submission. [Stellar CLI](https://developers.stellar.org/docs/tools/cli/install-cli)
+Run `cargo test --locked` to verify the vault. Use Stellar CLI 30.0.1 to build the vault WASM. The V3 WASM (`2e3dc722e5d11027d438b392fb77666cd769dd0623008da19da5bcac1920c109`) is uploaded on Stellar Testnet and instantiated by the live V3 vaults; the upload, setup, funding, direct payout, and Base Sepolia CCTP payout transactions are listed in the [submission dossier](https://github.com/Stellar-Policy-Pay/backend/blob/main/SUBMISSION.md). [Stellar CLI](https://developers.stellar.org/docs/tools/cli/install-cli)
 
 - [Verified payment and deployment](#verified-payment-and-deployment)
 - [Architecture and authorization](#architecture-and-authorization)
@@ -85,7 +85,7 @@ The owner signs changes to the spending authority and can withdraw available fun
 
 ## What Soroban enforces
 
-An executor signature authorizes a payout only while the policy is active. `pay` checks the current policy version, the payout and policy expiry, the recipient allowlist, a positive amount, available balance, per-payment and weekly and lifetime caps, and an unused request ID. These rules still apply if the configured executor signs a payout outside the backend. [Soroban payout implementation](stellar-vault/src/lib.rs)
+An executor signature authorizes a payout only while the policy is active. `pay` checks the current policy version, the payout and policy expiry, the recipient allowlist, a positive amount, available balance, per-payment, daily, weekly, and lifetime caps, and an unused request ID. These rules still apply if the configured executor signs a payout outside the backend. [Soroban payout implementation](stellar-vault/src/lib.rs)
 
 The worker validates the finalized GenLayer decision before it signs. The vault records the supplied request hash and decision reference in its `paid` event. To audit a payout, match that event to the successful USDC transfer on Stellar, then resolve the decision reference on StudioNet and check the finalized verdict against the request ID, request hash, mandate hash, and policy version. [Worker verification](https://github.com/Stellar-Policy-Pay/backend/blob/main/src/worker.ts) · [Published payout and review](https://github.com/Stellar-Policy-Pay/backend/blob/main/docs/deployments/hosted-testnet.json)
 
@@ -97,16 +97,18 @@ To integrate at the application level, create and fund a vault in the workspace,
 
 | Soroban entry point | Caller | Contract behavior |
 | --- | --- | --- |
-| `__constructor(owner, executor, token, policy, messenger)` | Owner | Initializes a v2 vault with the Circle TokenMessengerMinter |
+| `__constructor(owner, executor, token, policy, messenger, bridge_destinations)` | Owner | Initializes a V3 vault with the Circle TokenMessengerMinter and cross-chain destinations |
 | `configure(expected_version, policy)` | Owner | Installs the next active policy and clears a pause or revocation |
+| `configure_v3(expected_version, policy, bridge_destinations)` | Owner | Installs the next active policy and replaces the cross-chain destinations |
 | `pause(expected_version)` and `revoke(expected_version)` | Owner | Stops agent payouts and advances the policy version |
 | `rotate_executor(expected_version, executor)` | Owner | Changes the signer for future payouts and advances the version |
 | `withdraw(amount)` | Owner | Transfers the configured token back to the owner |
 | `bridge_withdraw(transfer_id, amount, destination_domain, mint_recipient, max_fee, valid_until)` | Owner | Atomically approves and burns USDC through Circle CCTP |
 | `pay(request_id, policy_version, recipient, amount, valid_until, request_hash, decision_ref)` | Executor | Checks limits, records the request as paid, transfers the token, and emits `paid` |
+| `__check_auth(signature_payload, approval, auth_contexts)` | Soroban auth | Validates one exact x402 USDC transfer using the executor signature, allowlist, and budgets |
 | `snapshot()` and `is_paid(request_id)` | Read access | Return current vault state and check the persistent replay marker |
 
-Fund a deployed vault by transferring the configured token to its contract address. Amounts use integer base units, with `10,000,000` units per USDC. The policy accepts 1–64 unique recipients and requires per-payment limit ≤ daily budget ≤ weekly budget ≤ total budget. Weekly spend uses `floor(ledger_timestamp / 604800)` buckets. Policy changes preserve accumulated spend. A failed token transfer reverts the charge and replay marker together. An archived replay marker must be restored before it can be accessed. [Vault interface and policy validation](stellar-vault/src/lib.rs)
+Fund a deployed vault by transferring the configured token to its contract address. Amounts use integer base units, with `10,000,000` units per USDC on Stellar. The policy accepts 1–64 unique recipients and requires per-payment limit ≤ daily budget ≤ weekly budget ≤ total budget. Daily spend uses `floor(ledger_timestamp / 86400)` buckets and weekly spend uses `floor(ledger_timestamp / 604800)` buckets. Policy changes preserve accumulated spend. A failed token transfer reverts the charge and replay marker together. An archived replay marker must be restored before it can be accessed. CCTP destinations store `(domain, recipient)` pairs. In the workspace, one bare EVM address is expanded to an allowlist entry for each supported CCTP EVM chain; `chain:address` is used for chain-specific or non-EVM destinations. [Vault interface and policy validation](stellar-vault/src/lib.rs)
 
 The GenLayer operator registers the exact UTF-8 mandate and its SHA-256 hash with `register_policy`. The worker calls `evaluate` with the exact request JSON and request hash. The stored decision binds the request ID, policy key, policy version, mandate hash, and request hash. For integration, use `get_policy` and `get_decision` to inspect those records. Mandate and payment context are sent to StudioNet. [GenLayer implementation](genlayer/AgentMandate.py)
 
@@ -138,8 +140,10 @@ python3 -m venv .venv
 .venv/bin/genvm-lint check genlayer/AgentMandate.py
 ```
 
-## Changes since the previous commit
+## Full Orbit delivery notes
 
-This documentation update adds verifiable Testnet receipts, the contract call flow, and the build and integration instructions. The previous commit, `391bc14`, added a regression test that advances past a replay marker's TTL and proves the same request stays blocked. That commit changed the test suite. [Diff since `391bc14`](https://github.com/Stellar-Policy-Pay/contracts/compare/391bc14...main) · [Replay regression commit](https://github.com/Stellar-Policy-Pay/contracts/commit/391bc14)
+- **V3 vault and x402.** Added `daily_budget`, `bridge_withdraw`, `configure_v3` with cross-chain destinations, x402 `__check_auth`, and persistent replay markers. [`1c28689`](https://github.com/Stellar-Policy-Pay/contracts/commit/1c28689)
+- **CCTP domain zero.** Allowed Ethereum CCTP domain 0 in vault destinations with regression coverage. [`88e134b`](https://github.com/Stellar-Policy-Pay/contracts/commit/88e134b)
+- **Live verification.** The V3 WASM is uploaded on Stellar Testnet and instantiated by live vaults; direct Stellar and Base Sepolia CCTP payouts are recorded in the [submission dossier](https://github.com/Stellar-Policy-Pay/backend/blob/main/SUBMISSION.md).
 
 See the contribution guide for reproducible tests and open work. Both contracts use the MIT license. `AgentMandate.py` adapts code from AgentPay under its original notice. [Contributing](CONTRIBUTING.md) · [Vault license](LICENSE) · [GenLayer license](genlayer/LICENSE)
